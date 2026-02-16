@@ -1,5 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process;
 
 // ANSI Colors
@@ -51,6 +55,50 @@ struct CurrentUsage {
     input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+}
+
+// State persistence for detecting context clears
+
+#[derive(Debug, Serialize, Deserialize)]
+struct State {
+    previous_used_percentage: f64,
+    cost_offset: f64,
+    duration_offset: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            previous_used_percentage: 0.0,
+            cost_offset: 0.0,
+            duration_offset: 0,
+        }
+    }
+}
+
+fn state_file_path(workspace_dir: Option<&str>) -> PathBuf {
+    let key = workspace_dir.unwrap_or("__no_workspace__");
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let hash = hasher.finish();
+    PathBuf::from(format!("/tmp/claude_status_{:x}.json", hash))
+}
+
+fn load_state(path: &PathBuf) -> State {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str(&contents).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(path: &PathBuf, state: &State) {
+    if let Ok(json) = serde_json::to_string(state) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn detect_context_clear(previous: f64, current: f64) -> bool {
+    previous > 30.0 && (previous - current) > 30.0
 }
 
 // Formatting functions
@@ -138,19 +186,8 @@ fn main() {
         .map(format_directory)
         .unwrap_or_else(|| "?".to_string());
 
-    let cost = input
-        .cost
-        .as_ref()
-        .and_then(|c| c.total_cost_usd)
-        .map(format_cost)
-        .unwrap_or_else(|| "?".to_string());
-
-    let duration = input
-        .cost
-        .as_ref()
-        .and_then(|c| c.total_duration_ms)
-        .map(format_duration)
-        .unwrap_or_else(|| "?".to_string());
+    let raw_cost = input.cost.as_ref().and_then(|c| c.total_cost_usd);
+    let raw_duration = input.cost.as_ref().and_then(|c| c.total_duration_ms);
 
     let total_in = input
         .context_window
@@ -175,6 +212,36 @@ fn main() {
         .context_window
         .as_ref()
         .and_then(|c| c.used_percentage);
+
+    // State management for context clear detection
+    let state_path = state_file_path(workspace_dir);
+    let mut state = load_state(&state_path);
+
+    let current_used = used_percent.unwrap_or(0.0);
+    if detect_context_clear(state.previous_used_percentage, current_used) {
+        // Context was cleared — snapshot current totals as new offsets
+        state.cost_offset = raw_cost.unwrap_or(0.0);
+        state.duration_offset = raw_duration.unwrap_or(0);
+    }
+
+    // Handle new session: if raw values are less than offsets, reset
+    if raw_cost.unwrap_or(0.0) < state.cost_offset {
+        state.cost_offset = 0.0;
+    }
+    if raw_duration.unwrap_or(0) < state.duration_offset {
+        state.duration_offset = 0;
+    }
+
+    let cost = raw_cost
+        .map(|c| format_cost((c - state.cost_offset).max(0.0)))
+        .unwrap_or_else(|| "?".to_string());
+
+    let duration = raw_duration
+        .map(|d| format_duration(d.saturating_sub(state.duration_offset)))
+        .unwrap_or_else(|| "?".to_string());
+
+    state.previous_used_percentage = current_used;
+    save_state(&state_path, &state);
 
     // Calculate current tokens from current_usage
     let current_tokens = input
@@ -310,5 +377,116 @@ mod tests {
         let json = r#"{"context_window":{"current_usage":null}}"#;
         let input: StatusInput = serde_json::from_str(json).unwrap();
         assert!(input.context_window.unwrap().current_usage.is_none());
+    }
+
+    // Context clear detection tests
+
+    #[test]
+    fn test_detect_context_clear_large_drop() {
+        assert!(detect_context_clear(80.0, 10.0));
+        assert!(detect_context_clear(95.0, 5.0));
+    }
+
+    #[test]
+    fn test_detect_context_clear_small_drop() {
+        assert!(!detect_context_clear(80.0, 60.0));
+        assert!(!detect_context_clear(50.0, 40.0));
+    }
+
+    #[test]
+    fn test_detect_context_clear_low_base() {
+        // Previous was low — not a context clear, just early in session
+        assert!(!detect_context_clear(10.0, 5.0));
+        assert!(!detect_context_clear(25.0, 2.0));
+    }
+
+    #[test]
+    fn test_detect_context_clear_first_run() {
+        assert!(!detect_context_clear(0.0, 0.0));
+        assert!(!detect_context_clear(0.0, 15.0));
+    }
+
+    #[test]
+    fn test_detect_context_clear_exact_threshold() {
+        // previous > 30 and drop > 30
+        assert!(detect_context_clear(31.0, 0.0)); // 31 > 30 and 31-0=31 > 30
+        assert!(!detect_context_clear(30.0, 0.0)); // 30 is NOT > 30
+        assert!(!detect_context_clear(61.0, 31.0)); // 61 > 30 but 61-31=30 is NOT > 30
+        assert!(detect_context_clear(61.0, 30.0)); // 61 > 30 and 61-30=31 > 30
+    }
+
+    #[test]
+    fn test_detect_context_clear_increasing() {
+        assert!(!detect_context_clear(40.0, 60.0));
+        assert!(!detect_context_clear(50.0, 80.0));
+    }
+
+    // State file path tests
+
+    #[test]
+    fn test_state_file_path_with_workspace() {
+        let path = state_file_path(Some("/home/user/project"));
+        assert!(path.to_str().unwrap().starts_with("/tmp/claude_status_"));
+        assert!(path.to_str().unwrap().ends_with(".json"));
+    }
+
+    #[test]
+    fn test_state_file_path_without_workspace() {
+        let path = state_file_path(None);
+        assert!(path.to_str().unwrap().starts_with("/tmp/claude_status_"));
+        assert!(path.to_str().unwrap().ends_with(".json"));
+    }
+
+    #[test]
+    fn test_state_file_path_different_workspaces_differ() {
+        let path1 = state_file_path(Some("/home/user/project_a"));
+        let path2 = state_file_path(Some("/home/user/project_b"));
+        assert_ne!(path1, path2);
+    }
+
+    #[test]
+    fn test_state_file_path_same_workspace_stable() {
+        let path1 = state_file_path(Some("/home/user/project"));
+        let path2 = state_file_path(Some("/home/user/project"));
+        assert_eq!(path1, path2);
+    }
+
+    // State persistence tests
+
+    #[test]
+    fn test_load_state_missing_file() {
+        let path = PathBuf::from("/tmp/claude_status_test_nonexistent_999.json");
+        let _ = fs::remove_file(&path); // ensure it doesn't exist
+        let state = load_state(&path);
+        assert_eq!(state.previous_used_percentage, 0.0);
+        assert_eq!(state.cost_offset, 0.0);
+        assert_eq!(state.duration_offset, 0);
+    }
+
+    #[test]
+    fn test_save_and_load_state_roundtrip() {
+        let path = PathBuf::from("/tmp/claude_status_test_roundtrip.json");
+        let state = State {
+            previous_used_percentage: 75.5,
+            cost_offset: 1.234,
+            duration_offset: 5000,
+        };
+        save_state(&path, &state);
+        let loaded = load_state(&path);
+        assert_eq!(loaded.previous_used_percentage, 75.5);
+        assert_eq!(loaded.cost_offset, 1.234);
+        assert_eq!(loaded.duration_offset, 5000);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_load_state_corrupted_file() {
+        let path = PathBuf::from("/tmp/claude_status_test_corrupted.json");
+        fs::write(&path, "not valid json {{{").unwrap();
+        let state = load_state(&path);
+        assert_eq!(state.previous_used_percentage, 0.0);
+        assert_eq!(state.cost_offset, 0.0);
+        assert_eq!(state.duration_offset, 0);
+        let _ = fs::remove_file(&path);
     }
 }
